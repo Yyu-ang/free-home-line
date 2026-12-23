@@ -28,6 +28,7 @@ CREDS = os.path.join(HERE, "creds.json")
 CANDS = os.path.join(HERE, "candidates.json")
 RESULTS = os.path.join(HERE, "screen-results.json")
 LOG = os.path.join(HERE, "screen-log.jsonl")
+PREPROXY = os.environ.get("SCREEN_PREPROXY")  # only explicit; curl --preproxy needs SOCKS, HTTP preproxy is silently ignored and fakes egress
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
 def now_iso():
@@ -54,19 +55,18 @@ def save_creds(c):
     os.chmod(CREDS, 0o600)
 
 def api(path, body=None, token=None, method="POST"):
-    req = urllib.request.Request(BASE + path, method=method)
-    req.add_header("Content-Type", "application/json")
+    # local patch (Muse VM): urllib ignores the egress proxy; curl honors env proxies
+    cmd = ["curl", "-sS", "-m", "30", "-X", method, BASE + path,
+           "-H", "Content-Type: application/json"]
     if token:
-        req.add_header("Authorization", "Bearer " + token)
-    data = json.dumps(body).encode() if body is not None else None
+        cmd += ["-H", "Authorization: Bearer " + token]
+    if body is not None:
+        cmd += ["-d", json.dumps(body)]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
     try:
-        with urllib.request.urlopen(req, data=data, timeout=30) as r:
-            return json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        try:
-            return {"_http": e.code, **json.loads(e.read().decode())}
-        except Exception:
-            return {"_http": e.code, "_raw": "unparseable"}
+        return json.loads(out.stdout)
+    except Exception:
+        return {"_raw": out.stdout[:200], "_err": out.stderr[:200]}
 
 def token():
     c = load_creds()
@@ -175,7 +175,7 @@ BLOCKED = "__GATE_BLOCKED__"
 def egress_ip(proxy_host, http_port, auth_token, timeout=90):
     try:
         out = subprocess.run(
-            ["curl", "-s", "-v", "-m", str(timeout), "--proxy", f"http://{proxy_host}:{http_port}",
+            ["curl", "-s", "-v", "-m", str(timeout)] + (["--preproxy", PREPROXY] if PREPROXY else []) + ["--proxy", f"http://{proxy_host}:{http_port}",
              "--proxy-user", f"{auth_token}:", "https://api.ipify.org?format=json"],
             capture_output=True, text=True, timeout=timeout + 10)
         err = out.stderr or ""
@@ -376,7 +376,7 @@ def save_results(results):
 
 # ---------- finalize ----------
 def speed_test(proxy_host, http_port, auth_token):
-    px = ["--proxy", f"http://{proxy_host}:{http_port}", "--proxy-user", f"{auth_token}:"]
+    px = (["--preproxy", PREPROXY] if PREPROXY else []) + ["--proxy", f"http://{proxy_host}:{http_port}", "--proxy-user", f"{auth_token}:"]
     lat = []
     for _ in range(3):
         t0 = time.time()
@@ -468,7 +468,7 @@ def finalize():
         auth_form_ip = None
         try:
             out = subprocess.run(
-                ["curl", "-s", "-m", "20", "-x", f"https://{host}:{port}",
+                ["curl", "-s", "-m", "20"] + (["--preproxy", PREPROXY] if PREPROXY else []) + ["-x", f"https://{host}:{port}",
                  "--proxy-user", f"{tok}:", "https://api.ipify.org?format=json"],
                 capture_output=True, text=True, timeout=25)
             auth_form_ip = json.loads(out.stdout)["ip"]
