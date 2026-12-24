@@ -176,14 +176,14 @@ def egress_ip(proxy_host, http_port, auth_token, timeout=90):
     try:
         out = subprocess.run(
             ["curl", "-s", "-v", "-m", str(timeout), "--proxy", f"http://{proxy_host}:{http_port}",
-             "--proxy-user", f"{auth_token}:", "https://api.ipify.org?format=json"],
+             "--proxy-user", f"{auth_token}:", "https://ifconfig.me/ip"],
             capture_output=True, text=True, timeout=timeout + 10)
         err = out.stderr or ""
         if "Other TCP" in err or "turned off for this assistant" in err:
             return BLOCKED
         if out.returncode == 28:  # curl timeout: likely approval held the connection
             return BLOCKED
-        return json.loads(out.stdout)["ip"]
+        return out.stdout.strip() or None
     except Exception:
         return None
 
@@ -390,7 +390,7 @@ def speed_test(proxy_host, http_port, auth_token):
     mbps = None
     try:
         out = subprocess.run(
-            ["curl", "-s", "-m", "60"] + px + ["-o", "/dev/null",
+            ["curl", "-s", "-m", "60"] + px + ["-o", os.devnull,
              "-w", "%{speed_download}", "https://speed.cloudflare.com/__down?bytes=5000000"],
             capture_output=True, text=True, timeout=70)
         mbps = round(float(out.stdout) * 8 / 1e6, 2)
@@ -469,9 +469,9 @@ def finalize():
         try:
             out = subprocess.run(
                 ["curl", "-s", "-m", "20", "-x", f"https://{host}:{port}",
-                 "--proxy-user", f"{tok}:", "https://api.ipify.org?format=json"],
+                 "--proxy-user", f"{tok}:", "https://ifconfig.me/ip"],
                 capture_output=True, text=True, timeout=25)
-            auth_form_ip = json.loads(out.stdout)["ip"]
+            auth_form_ip = out.stdout.strip() or None
         except Exception:
             pass
         winner = {"provider_client_id": pid, "proxy_client_id": proxy_client,
