@@ -30,12 +30,20 @@ RESULTS = os.path.join(HERE, "screen-results.json")
 LOG = os.path.join(HERE, "screen-log.jsonl")
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 
+# Hosts often carry a desktop proxy env (e.g. v2rayN 127.0.0.1:10808)
+# that may be off; screening must go direct or every lookup silently
+# fails (2026-12-25 XYP auto-rescreen). Opt back in via SCREEN_PREPROXY.
+if not os.environ.get("SCREEN_PREPROXY"):
+    for _k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+               "all_proxy", "ALL_PROXY"):
+        os.environ.pop(_k, None)
+
 def now_iso():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def log(event, **kw):
     rec = {"t": now_iso(), "event": event, **kw}
-    with open(LOG, "a") as f:
+    with open(LOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     print(json.dumps(rec, ensure_ascii=False), flush=True)
 
@@ -45,11 +53,11 @@ def _need_creds(path):
 
 def load_creds():
     _need_creds(CREDS)
-    with open(CREDS) as f:
+    with open(CREDS, encoding="utf-8") as f:
         return json.load(f)
 
 def save_creds(c):
-    with open(CREDS, "w") as f:
+    with open(CREDS, "w", encoding="utf-8") as f:
         json.dump(c, f, indent=2)
     os.chmod(CREDS, 0o600)
 
@@ -140,7 +148,7 @@ def enum():
                 break
         log("city_done", city=city, pool=loc.get("provider_count"), total=len(out))
     out.sort(key=lambda p: (p.get("tier", 99), -p.get("estimated_bytes_per_second", 0)))
-    with open(CANDS, "w") as f:
+    with open(CANDS, "w", encoding="utf-8") as f:
         json.dump({"us_location_id": us_id, "providers": out, "enumerated_at": now_iso()}, f, indent=2)
     log("enum_done", total=len(out))
 
@@ -222,14 +230,40 @@ def rdns(ip):
         return None
 
 def ip_api(ip):
+    # ip-api free tier rate-limits (45/min) and can transiently refuse;
+    # a failed lookup must never masquerade as a verdict (2026-12-25:
+    # 83 stable US candidates were all misjudged not_us on empty {}).
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(
+                f"http://ip-api.com/json/{ip}?fields=status,countryCode,regionName,city,isp,org,as,proxy,hosting,mobile,query",
+                headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                d = json.loads(r.read().decode())
+            if d.get("countryCode"):
+                return d
+        except Exception:
+            pass
+        time.sleep(2 * (attempt + 1))
+    # fallback: ipwho.is (no proxy flag; hosting inferred from conn type,
+    # Ping0/Scamalytics gates still apply downstream)
     try:
-        req = urllib.request.Request(
-            f"http://ip-api.com/json/{ip}?fields=status,countryCode,regionName,city,isp,org,as,proxy,hosting,mobile,query",
-            headers={"User-Agent": UA})
+        req = urllib.request.Request(f"https://ipwho.is/{ip}",
+                                     headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=15) as r:
-            return json.loads(r.read().decode())
+            d = json.loads(r.read().decode())
+        conn = d.get("connection") or {}
+        if d.get("success") and d.get("country_code"):
+            return {"status": "success", "countryCode": d["country_code"],
+                    "regionName": d.get("region"), "city": d.get("city"),
+                    "isp": conn.get("isp"), "org": conn.get("org"),
+                    "as": f"AS{conn.get('asn')} {conn.get('org') or ''}".strip(),
+                    "proxy": False,
+                    "hosting": conn.get("type") not in ("isp", None),
+                    "query": ip, "source": "ipwho.is"}
     except Exception:
-        return {}
+        pass
+    return {}
 
 def fetch_page(url, timeout=20):
     try:
@@ -280,15 +314,16 @@ DC_KEYWORDS = ["amazon", "google", "microsoft", "azure", "digitalocean", "ovh", 
 
 def screen(max_candidates=90, want_passers=3):
     cleanup_proxies()
-    with open(CANDS) as f:
+    with open(CANDS, encoding="utf-8") as f:
         cand = json.load(f)
     providers = cand["providers"][:max_candidates]
     results = []
     if os.path.exists(RESULTS):
-        with open(RESULTS) as f:
+        with open(RESULTS, encoding="utf-8", errors="replace") as f:
             results = json.load(f)
     # unstable verdicts may be approval-wait artifacts; retest them
-    results = [r for r in results if r.get("verdict") != "unstable_or_timeout"]
+    results = [r for r in results
+               if r.get("verdict") not in ("unstable_or_timeout", "ip_api_failed")]
     save_results(results)
     done_ids = {r["provider_client_id"] for r in results}
     seen_dc_ips = {r["exit_ip"] for r in results
@@ -336,9 +371,11 @@ def screen(max_candidates=90, want_passers=3):
         info = ip_api(ip)
         rec["ip_api"] = info
         org = (info.get("org") or "") + " " + (info.get("isp") or "")
-        if info.get("countryCode") != "US":
+        if not info.get("countryCode"):
+            rec["verdict"] = "ip_api_failed"
+        elif info.get("countryCode") != "US":
             rec["verdict"] = "not_us"
-        elif info.get("hosting") or any(k in org.lower() for k in DC_KEYWORDS):
+        elif info.get("hosting") or info.get("proxy") or any(k in org.lower() for k in DC_KEYWORDS):
             rec["verdict"] = "datacenter"
             seen_dc_ips.add(ip)
         else:
@@ -371,7 +408,7 @@ def round2_ok(rec):
     return True
 
 def save_results(results):
-    with open(RESULTS, "w") as f:
+    with open(RESULTS, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2, ensure_ascii=False)
 
 # ---------- finalize ----------
@@ -420,7 +457,7 @@ def downgrade_blocked(inc_fraud, cand_fraud, incumbent_gone=False):
     return cand > inc
 
 def finalize():
-    with open(RESULTS) as f:
+    with open(RESULTS, encoding="utf-8", errors="replace") as f:
         results = json.load(f)
     cands = [r for r in results if r.get("round2_pass")]
     def rank(r):
@@ -617,7 +654,7 @@ rules:
   - MATCH,PROXY
 """
     yaml_name = f"{prefix}-{city_cn}{suffix_cn}.yaml"
-    with open(os.path.join(files_dir, yaml_name), "w") as f:
+    with open(os.path.join(files_dir, yaml_name), "w", encoding="utf-8") as f:
         f.write(flclash)
     shadowrocket = f"""URnetwork {kind} · Shadowrocket 配置
 {remark.replace('# ', '')}
